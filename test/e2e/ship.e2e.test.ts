@@ -25,6 +25,7 @@
 import { describe, expect, it } from 'vitest';
 import { once } from 'node:events';
 import { Signer } from '../../src/chain/keys.js';
+import { DRAIN_EXIT } from '../../src/sink/shipper.js';
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -150,9 +151,12 @@ describe.skipIf(!TSX_AVAILABLE)('e2e ship: live replication to a real receiver',
 
     /* --- a FRESH shipper re-verifies from seq 1 and stalls -------------- */
     const stalled = await runCli(['ship', '--drain', '--data-dir', dataDir, '--store', 'jsonl'], sinkEnv);
-    // Fail-open: a stall is loud, never a non-zero exit that would fail a
-    // build (docs/sink.md — "put it in a final step with || true").
-    expect(stalled.code).toBe(0);
+    // A stall is loud, and --drain says so in its exit code: 4, its own code,
+    // so CI can tell it from an outage (3). Failing the build or not stays
+    // the build's choice: the documented step is `ship --drain || true`
+    // (docs/sink.md, "ship --drain exit codes").
+    expect(stalled.code).toBe(DRAIN_EXIT.stalled);
+    expect(stalled.stderr).toContain('exit 4 (stalled)');
     expect(stalled.stderr).toContain('sink stalled');
     expect(stalled.stderr).toContain('hash_mismatch');
 
@@ -206,9 +210,11 @@ describe.skipIf(!TSX_AVAILABLE)('e2e ship: live replication to a real receiver',
       MCP_RECORDER_SINK: wrong.url,
       MCP_RECORDER_SINK_TOKEN: TOKEN,
     });
-    // Fail-open on the sender: a refusal is loud, never a non-zero exit, and
-    // nothing was delivered.
-    expect(refused.code).toBe(0);
+    // A refusal is loud, nothing was delivered, and --drain exits 5
+    // (rejected): a credential problem, not an outage. `|| true` in CI still
+    // keeps it from failing a build.
+    expect(refused.code).toBe(DRAIN_EXIT.rejected);
+    expect(refused.stderr).toContain('exit 5 (rejected)');
     expect(refused.stderr).toContain("sink refused this install's credential (403)");
     expect(refused.stderr).toContain('ship: delivered 0 record(s)');
     // The receiver wrote the refusal down and stored NOTHING.

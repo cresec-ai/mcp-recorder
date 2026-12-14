@@ -589,7 +589,7 @@ export class ReceiverStore {
    * secret before they can see anything is how that happens.
    */
   operatorToken(): string {
-    const path = join(this.dataDir, FILES.OPERATOR_TOKEN);
+    const path = operatorTokenPath(this.dataDir);
     if (existsSync(path)) {
       const text = readFileSync(path, 'utf8').trim();
       if (text !== '') return text;
@@ -598,6 +598,11 @@ export class ReceiverStore {
     writeFileSync(path, token + '\n', { mode: 0o600 });
     return token;
   }
+}
+
+/** Where a receiver keeps its operator token (minted on first run, 0600). */
+export function operatorTokenPath(dataDir: string): string {
+  return join(dataDir, FILES.OPERATOR_TOKEN);
 }
 
 /** 256 bits of opaque token, hex. */

@@ -113,6 +113,49 @@ export interface ShipperResult {
   posts: number;
 }
 
+/**
+ * `ship --drain` exit codes, one per outcome, so a CI step that wants to
+ * notice can tell a sink outage from a tamper stall from a fork. The
+ * documented `|| true` still swallows every one of them: whether a sink
+ * problem fails a build is the build's choice, never the recorder's. 1 is
+ * not used (it means "verification failed" elsewhere) and 2 stays the usage
+ * or configuration error every subcommand shares.
+ */
+export const DRAIN_EXIT = {
+  /** The receiver holds every sealed record (or there was nothing to ship). */
+  drained: 0,
+  /** --timeout ran out with records still unsent: sink down, slow, 5xx, 429. */
+  timeout: 3,
+  /** The shipper parked itself: the local chain does not verify or cannot
+   *  produce the next batch, the receiver is ahead of it, or the receiver
+   *  rejected the same batch twice. Retrying will not help; look first. */
+  stalled: 4,
+  /** The sink refused this install: its credential (401/403), or it
+   *  answered for another chain or key. */
+  rejected: 5,
+  /** The receiver holds a different history for this chain (chain_fork). */
+  forked: 6,
+  /** Another shipper holds this data dir's lock, so this one shipped nothing. */
+  busy: 7,
+} as const;
+
+export type DrainOutcome = keyof typeof DRAIN_EXIT;
+
+/** Which DRAIN_EXIT outcome a finished drain run is. */
+export function drainOutcome(result: Pick<ShipperResult, 'state' | 'lag'>): DrainOutcome {
+  switch (result.state) {
+    case 'forked':
+      return 'forked';
+    case 'refused':
+    case 'unauthorized':
+      return 'rejected';
+    case 'stalled':
+      return 'stalled';
+    default:
+      return result.lag > 0 ? 'timeout' : 'drained';
+  }
+}
+
 const DEFAULT_POLL_MS = 1_000;
 /** No local growth and no delivery for this long: exit, and let the next
  *  `record`/`hook` respawn us. Supervised fleets pass 0 and run forever. */
@@ -249,7 +292,10 @@ export async function runShipper(opts: ShipperOpts): Promise<ShipperResult> {
       pid: process.pid,
     };
     if (chainId !== undefined) status.chain_id = chainId;
-    if (cursor?.attested_seq !== undefined) status.attested_seq = cursor.attested_seq;
+    // Attestation counts for THIS chain only up to where the receiver's copy
+    // is this chain. After a fork the receiver's cursor attests its other
+    // branch, which once printed as `next_seq 12, attested_seq 22`.
+    if (cursor?.attested_seq !== undefined) status.attested_seq = Math.min(cursor.attested_seq, Math.max(0, nextSeq - 1));
     if (lastError !== undefined) status.last_error = lastError;
     if (lastErrorAt !== undefined) status.last_error_at = lastErrorAt;
     if (lastSuccessAt !== undefined) status.last_success_at = lastSuccessAt;

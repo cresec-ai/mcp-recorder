@@ -7,15 +7,16 @@
  * (verify/query/sessions) print human or --json output on stdout.
  *
  * Exit codes: 0 ok (record/http: the wrapped server's code), 1 verification
- * failed / nothing to export, 2 usage or unexpected error.
+ * failed / nothing to export, 2 usage or unexpected error. `ship --drain`
+ * has one code per outcome on top of those (DRAIN_EXIT, src/sink/shipper.ts).
  */
 
 import { reconcileEvents } from './capture/reconcile.js';
 import { DurableDelivery, inspectDelivery } from './capture/spool.js';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -47,15 +48,35 @@ import type { CompiledPolicy } from './hook/policy.js';
 import { parseToolName as parseHookToolName } from './hook/names.js';
 import { formatPolicyErrors, validatePolicyObject } from './policy/validate.js';
 import type { PolicyError } from './policy/validate.js';
-import { buildHookCommand, planHookInstall, planHookUndo } from './hook/install.js';
+import {
+  buildHookCommand,
+  hasManagedHook,
+  managedHookDataDirs,
+  planHookInstall,
+  planHookUndo,
+  renderSettings,
+} from './hook/install.js';
+import {
+  atomicWriteBytes,
+  firstMissingDir,
+  hookSnapshotPath,
+  originalBytes,
+  readHookSnapshot,
+  removeCreatedDirs,
+  removeHookSnapshot,
+  writeHookSnapshot,
+} from './hook/snapshot.js';
+import type { HookSettingsSnapshot } from './hook/snapshot.js';
 import { runHook } from './hook/run.js';
 import { runHttpProxy } from './proxy/http.js';
 import { runStdioProxy } from './proxy/stdio.js';
 import { toolCensus } from './query/census.js';
+import { zeroMatchHint } from './query/hint.js';
 import { queryStore } from './query/touched.js';
 import { resolveSinkConfig } from './sink/config.js';
 import type { SinkSurface } from './sink/protocol.js';
-import { runShipper } from './sink/shipper.js';
+import { DRAIN_EXIT, drainOutcome, runShipper } from './sink/shipper.js';
+import type { DrainOutcome } from './sink/shipper.js';
 import {
   acquireShipLock,
   readCursorCache,
@@ -107,6 +128,7 @@ import type {
   VerifyResult,
 } from './types.js';
 import { ENV, FILES } from './types.js';
+import { bundleAccessError } from './verify/access.js';
 import { verifyRecords, verifyStore } from './verify/verify.js';
 import type { VerifyOpts } from './verify/verify.js';
 import { VERSION } from './version.js';
@@ -267,8 +289,10 @@ Everything else:
                         [--dry-run] [--undo] [--json]
       merge PreToolUse/PostToolUse/PostToolUseFailure (matcher mcp__.* or .*
       with --all-tools) and SessionEnd/Stop hook entries running 'hook' into a Claude Code
-      settings file (default .claude/settings.json in cwd; created if
-      missing), safely (timestamped backup) and reversibly (--undo).
+      settings file (default .claude/settings.local.json in cwd, which Claude
+      Code keeps out of git; created if missing), safely (the original is kept
+      in <data-dir>/hook-install/, never beside the file) and reversibly
+      (--undo restores it byte-for-byte unless it was edited since).
       --command overrides the generated command verbatim (e.g. a
       repo-relative development form)
   mcp-recorder ship     [--data-dir D] [--sink URL] [--token T | --token-file F]
@@ -279,7 +303,9 @@ Everything else:
       record/http/hook auto-start it when a sink is configured, so you rarely
       run this yourself. --drain ships the backlog and exits (the CI form:
       put it in a final step with '|| true' — a sink outage must never fail a
-      build). --status prints sink, key, chain_id, local head, receiver
+      build). Its exit code says how it went: 0 drained, 3 timed out with
+      records unsent, 4 stalled, 5 rejected by the sink, 6 forked, 7 another
+      shipper is running (docs/sink.md). --status prints sink, key, chain_id, local head, receiver
       next_seq, attested_seq, lag and the last error/success, without
       touching the network.
       Fail-open: a sink that is down, slow, 500ing, 401ing or hostile never
@@ -350,7 +376,8 @@ Flags:
   --all-tools     hook / hook install: also record built-in tools (Bash,
                    Edit, ...), not just mcp__-prefixed MCP tools
   --settings PATH hook install: settings file to edit (default
-                   .claude/settings.json in cwd)
+                   .claude/settings.local.json in cwd; .claude/settings.json
+                   when an earlier install put the hook there)
   --command CMD   hook install: override the generated hook command verbatim
   --sink URL      evidence sink base URL (env MCP_RECORDER_SINK); https only,
                    loopback is the only http exception. Setting it is the
@@ -1236,12 +1263,17 @@ async function verifyBundleDir(
   let stat;
   try {
     stat = statSync(resolved);
-  } catch {
-    err(`--bundle ${resolved} does not exist`);
+  } catch (cause) {
+    err(bundleAccessError(resolved, cause));
   }
   if (stat.isDirectory()) return verifyBundleFromDir(resolved, pinOpts);
   if (stat.isFile()) {
-    const buf = readFileSync(resolved);
+    let buf: Buffer;
+    try {
+      buf = readFileSync(resolved);
+    } catch (cause) {
+      err(bundleAccessError(resolved, cause));
+    }
     if (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b /* 'PK' */) {
       return verifyBundleFromZip(resolved, buf, pinOpts);
     }
@@ -1383,8 +1415,14 @@ async function cmdQuery(flags: Flags, positionals: string[]): Promise<void> {
   try {
     const sessionId = resolveSessionId(store, asStr(flags.session));
     const result = queryStore(store, needle, sessionId !== undefined ? { sessionId } : {});
+    // A zero from an exact-match tool reads as "never happened" unless it
+    // says how it matches. On stderr, so --json and the count line stay as they were.
+    const hintIfEmpty = (): void => {
+      if (result.matches.length === 0) for (const line of zeroMatchHint(needle)) diag(line);
+    };
     if (flags.json === true) {
       out(JSON.stringify(result, null, 2));
+      hintIfEmpty();
       return;
     }
     if (result.matches.length > 0) {
@@ -1404,6 +1442,7 @@ async function cmdQuery(flags: Flags, positionals: string[]): Promise<void> {
       out('');
     }
     out(`${result.matches.length} matches across ${result.sessions.length} sessions`);
+    hintIfEmpty();
   } finally {
     store.close();
   }
@@ -1565,6 +1604,11 @@ async function cmdUi(flags: Flags): Promise<void> {
       explicitPublicKeyHex,
       allowUnsigned,
     });
+    if (store.head().seq === 0) {
+      // The page says so too (src/replay/render.ts); this is for whoever only
+      // reads the terminal, or opens the page much later.
+      diag(`warning: no events: ${store.path} holds no recorded events, so the replay is empty (is --data-dir the store you meant?)`);
+    }
     if (outFile !== undefined) {
       const html = renderTimelineHtml(store, {
         ...(sessionId !== undefined ? { sessionId } : {}),
@@ -2099,7 +2143,12 @@ function shipStatusReport(config: RecorderConfig, sinkUrl: string | undefined): 
   if (chainId !== undefined) report.chain_id = chainId;
   if (nextSeq !== undefined) report.next_seq = nextSeq;
   const attested = status?.attested_seq ?? cached?.attested_seq;
-  if (attested !== undefined) report.attested_seq = attested;
+  // Never above next_seq - 1: the two can come from different writes (the
+  // status file and the cursor cache), and after a fork the receiver's
+  // attestation is of the OTHER branch. Neither attests this chain's records.
+  if (attested !== undefined) {
+    report.attested_seq = nextSeq !== undefined ? Math.min(attested, Math.max(0, nextSeq - 1)) : attested;
+  }
   if (status?.last_success_at !== undefined) report.last_success_at = status.last_success_at;
   if (status?.last_error !== undefined) report.last_error = status.last_error;
   if (status?.last_error_at !== undefined) report.last_error_at = status.last_error_at;
@@ -2148,12 +2197,20 @@ async function cmdShip(flags: Flags): Promise<void> {
   const surface: SinkSurface =
     surfaceRaw === 'record' || surfaceRaw === 'hook' || surfaceRaw === 'http' ? surfaceRaw : 'ship';
 
+  // --drain is the one form whose exit code says how it went (DRAIN_EXIT);
+  // the daemon form exits 0, as it always has.
+  const drainExit = (outcome: DrainOutcome): void => {
+    if (drain) process.exitCode = DRAIN_EXIT[outcome];
+  };
+
   ensureDataDir(config.dataDir);
   const lock = acquireShipLock(config.dataDir);
   if (lock === undefined) {
     // One in-flight shipper per chain is the whole ordering rule; a second
     // one would pipeline batches against the same cursor.
     diag('ship: another shipper is already running for this data dir');
+    if (drain) diag(`ship: shipped nothing — exit ${String(DRAIN_EXIT.busy)} (busy)`);
+    drainExit('busy');
     return;
   }
 
@@ -2166,6 +2223,25 @@ async function cmdShip(flags: Flags): Promise<void> {
   } catch (cause) {
     lock.release();
     diag(`ship: ${cause instanceof Error ? cause.message : String(cause)}`);
+    if (drain) {
+      // No key and no records is a data dir nothing was recorded into:
+      // nothing to drain. Records without the key to sign for them cannot
+      // ship at all, which is a stall.
+      let headSeq = 0;
+      try {
+        const probe = openConfiguredStore(config, { readOnly: true });
+        try {
+          headSeq = probe.head().seq;
+        } finally {
+          probe.close();
+        }
+      } catch {
+        /* unreadable reads as empty here; verify is the place to find out more */
+      }
+      const outcome: DrainOutcome = headSeq > 0 ? 'stalled' : 'drained';
+      diag(`ship: ${String(headSeq)} record(s) to ship — exit ${String(DRAIN_EXIT[outcome])} (${outcome})`);
+      drainExit(outcome);
+    }
     return;
   }
 
@@ -2218,10 +2294,13 @@ async function cmdShip(flags: Flags): Promise<void> {
       ...(idleExitMs !== undefined ? { idleExitMs } : {}),
     });
     if (drain) {
+      const outcome = drainOutcome(result);
       diag(
         `ship: delivered ${String(result.delivered)} record(s), ` +
-          `receiver next_seq ${String(result.nextSeq)}, lag ${String(result.lag)} (${result.state})`,
+          `receiver next_seq ${String(result.nextSeq)}, lag ${String(result.lag)} (${result.state})` +
+          ` — exit ${String(DRAIN_EXIT[outcome])} (${outcome})`,
       );
+      drainExit(outcome);
     }
   } finally {
     release();
@@ -2843,6 +2922,14 @@ interface HookInstallReport {
    *  other arguments) was replaced on — see planHookInstall. */
   replaced: string[];
   removed: string[];
+  /** --undo only: how the file was put back. 'original' = byte-for-byte what
+   *  it held before install; 'deleted' = it did not exist before install;
+   *  'entries' = it changed since install, so only this tool's entries were
+   *  taken out; 'none' = nothing of ours was there. */
+  restored?: 'original' | 'deleted' | 'entries' | 'none';
+  /** Default target only: the file is `.claude/settings.json` because an
+   *  earlier install put this recorder's hook there (see hookSettingsPath). */
+  legacy_settings?: boolean;
 }
 
 function printHookInstallResult(
@@ -2858,13 +2945,24 @@ function printHookInstallResult(
     return;
   }
   out(`settings: ${settingsPath}`);
+  if (report.legacy_settings === true) {
+    out('  (an earlier install put the hook in this file, so it is the one changed; a new');
+    out(`   install goes to ${HOOK_SETTINGS_LOCAL}, which Claude Code keeps out of git)`);
+  }
   if (dryRun) out('(dry run — nothing written)');
   if (isUndo) {
     out(
       report.removed.length > 0
-        ? `removed hook entries for: ${report.removed.join(', ')}`
+        ? `${dryRun ? 'would remove' : 'removed'} hook entries for: ${report.removed.join(', ')}`
         : 'nothing to remove',
     );
+    if (report.restored === 'original') {
+      out(dryRun ? 'would restore the file byte-for-byte to what it held before install' : 'restored the file byte-for-byte to what it held before install');
+    } else if (report.restored === 'deleted') {
+      out(dryRun ? 'would delete the file: it did not exist before install' : 'deleted the file: it did not exist before install');
+    } else if (report.restored === 'entries') {
+      out('the file changed after install, so only these entries were taken out and every other edit was kept');
+    }
   } else {
     if (report.replaced.length > 0) {
       out(`replaced a stale mcp-recorder hook (another node, install path or arguments) for: ${report.replaced.join(', ')}`);
@@ -2878,6 +2976,7 @@ function printHookInstallResult(
   if (backup !== null) {
     out('');
     out(`backup: ${backup}`);
+    out('  (what the file held before, kept outside the project; --undo puts it back)');
   }
 }
 
@@ -2885,13 +2984,13 @@ async function cmdHookInstall(flags: Flags): Promise<void> {
   guardStdoutEpipe();
   if (refuseNpxCacheInstall('hook install', flags, asStr(flags.command) === undefined)) return;
 
-  const settingsPath = resolve(asStr(flags.settings) ?? join('.claude', 'settings.json'));
   const dryRun = flags['dry-run'] === true;
   const isUndo = flags.undo === true;
   const jsonOut = flags.json === true;
   const allTools = flags['all-tools'] === true;
 
-  const dataDir = resolve(asStr(flags['data-dir']) ?? join(homedir(), '.mcp-recorder'));
+  const dataDirFlag = asStr(flags['data-dir']);
+  const dataDir = resolve(dataDirFlag ?? join(homedir(), '.mcp-recorder'));
   const policyPathRaw = asStr(flags.policy);
   const policyPath = policyPathRaw !== undefined ? resolve(policyPathRaw) : undefined;
   const clientName = asStr(flags.client);
@@ -2908,20 +3007,24 @@ async function cmdHookInstall(flags: Flags): Promise<void> {
     });
   const matcher = allTools ? '.*' : 'mcp__.*';
 
-  let raw = '{}';
+  const settingsPath = hookSettingsPath(flags, { command: asStr(flags.command) });
+  const legacy = asStr(flags.settings) === undefined && settingsPath === resolve(HOOK_SETTINGS_SHARED);
+
+  let bytes: Buffer | undefined;
   const existed = existsSync(settingsPath);
   if (existed) {
     try {
-      raw = readFileSync(settingsPath, 'utf8');
+      bytes = readFileSync(settingsPath);
     } catch (cause) {
       diag(`error: cannot read ${settingsPath}: ${cause instanceof Error ? cause.message : String(cause)}`);
       process.exitCode = 2;
       return;
     }
   }
+  const raw = bytes?.toString('utf8');
   let parsed: unknown;
   try {
-    parsed = JSON.parse(stripBom(raw));
+    parsed = JSON.parse(stripBom(raw ?? '{}'));
   } catch (cause) {
     diag(`error: ${settingsPath} is not valid JSON: ${cause instanceof Error ? cause.message : String(cause)}`);
     process.exitCode = 2;
@@ -2933,32 +3036,26 @@ async function cmdHookInstall(flags: Flags): Promise<void> {
     return;
   }
   const root = parsed as Record<string, unknown>;
-  const indent = detectIndent(raw);
-  const eol = detectEol(raw);
+  const legacyNote = legacy ? { legacy_settings: true } : {};
 
   if (isUndo) {
-    const plan = planHookUndo(root, { command });
-    if (dryRun || plan.removed.length === 0) {
-      printHookInstallResult(
-        settingsPath,
-        null,
-        { added: [], alreadyInstalled: [], replaced: [], removed: plan.removed },
-        jsonOut,
-        dryRun,
-        true,
-      );
-      return;
-    }
-    const backup = writeBackup(settingsPath);
-    writeJsonAtomic(settingsPath, plan.root, indent, eol);
-    printHookInstallResult(
+    undoHookInstall({
       settingsPath,
-      backup,
-      { added: [], alreadyInstalled: [], replaced: [], removed: plan.removed },
+      bytes,
+      raw,
+      root,
+      command,
+      // Where install kept the original: the data dir it was told, or the one
+      // its own hook command names, or the default.
+      dataDirs: [
+        ...(dataDirFlag !== undefined ? [dataDir] : []),
+        ...managedHookDataDirs(root).filter((d) => isAbsolute(d)),
+        ...(dataDirFlag === undefined ? [dataDir] : []),
+      ],
+      dryRun,
       jsonOut,
-      false,
-      true,
-    );
+      legacyNote,
+    });
     return;
   }
 
@@ -2967,7 +3064,7 @@ async function cmdHookInstall(flags: Flags): Promise<void> {
     printHookInstallResult(
       settingsPath,
       null,
-      { added: plan.added, alreadyInstalled: plan.alreadyInstalled, replaced: plan.replaced, removed: [] },
+      { added: plan.added, alreadyInstalled: plan.alreadyInstalled, replaced: plan.replaced, removed: [], ...legacyNote },
       jsonOut,
       true,
       false,
@@ -2981,29 +3078,172 @@ async function cmdHookInstall(flags: Flags): Promise<void> {
     printHookInstallResult(
       settingsPath,
       null,
-      { added: [], alreadyInstalled: plan.alreadyInstalled, replaced: [], removed: [] },
+      { added: [], alreadyInstalled: plan.alreadyInstalled, replaced: [], removed: [], ...legacyNote },
       jsonOut,
       false,
       false,
     );
     return;
   }
-  const backup = existed ? writeBackup(settingsPath) : null;
+
+  const next = Buffer.from(renderSettings(plan.root, raw), 'utf8');
+
+  // Keep what --undo needs BEFORE touching the file, in the data dir rather
+  // than beside the settings file (src/hook/snapshot.ts says why). If it
+  // cannot be kept, nothing is written: an install that cannot be undone
+  // exactly is not the one this command promises.
+  const snapshotFile = hookSnapshotPath(dataDir, settingsPath);
+  const prev = readHookSnapshot(snapshotFile, settingsPath);
+  let snapshot: HookSettingsSnapshot;
+  if (prev !== undefined && bytes !== undefined && sha256Hex(bytes) === prev.written_sha256) {
+    // Nobody touched the file since this tool last wrote it: what it held
+    // before the FIRST install is still the state to go back to.
+    snapshot = { ...prev, written_sha256: sha256Hex(next) };
+  } else if (plan.replaced.length === 0 && plan.alreadyInstalled.length === 0) {
+    // Nothing of ours in the file: these bytes ARE the original.
+    snapshot = {
+      version: 1,
+      settings: settingsPath,
+      original: bytes !== undefined ? { existed: true, bytes_b64: bytes.toString('base64') } : { existed: false },
+      created_dir: bytes === undefined ? firstMissingDir(settingsPath) : null,
+      had_hooks_key: Object.prototype.hasOwnProperty.call(root, 'hooks'),
+      written_sha256: sha256Hex(next),
+    };
+  } else {
+    // A hook of ours is already there and the file changed since it was
+    // written (or it predates this record): the pre-install bytes are not
+    // knowable any more, so undo will take out entries rather than restore.
+    snapshot = {
+      version: 1,
+      settings: settingsPath,
+      original: null,
+      created_dir: prev?.created_dir ?? null,
+      had_hooks_key: prev?.had_hooks_key ?? null,
+      written_sha256: sha256Hex(next),
+    };
+  }
+  try {
+    ensureDataDir(dataDir);
+    writeHookSnapshot(snapshotFile, snapshot);
+  } catch (cause) {
+    diag(
+      `error: cannot keep the undo record in ${dirname(snapshotFile)}: ` +
+        `${cause instanceof Error ? cause.message : String(cause)} — nothing was written`,
+    );
+    process.exitCode = 2;
+    return;
+  }
+
   // `.claude/` may not exist yet — a fresh project, or a user who has never
   // configured a hook. Creating the file without its directory is an ENOENT
   // on the atomic temp write, which is how the one-command install failed.
   if (!existed) mkdirSync(dirname(settingsPath), { recursive: true });
-  writeJsonAtomic(settingsPath, plan.root, indent, eol);
+  atomicWriteBytes(settingsPath, next);
   printHookInstallResult(
     settingsPath,
-    backup,
-    { added: plan.added, alreadyInstalled: plan.alreadyInstalled, replaced: plan.replaced, removed: [] },
+    snapshot.original !== null ? snapshotFile : null,
+    { added: plan.added, alreadyInstalled: plan.alreadyInstalled, replaced: plan.replaced, removed: [], ...legacyNote },
     jsonOut,
     false,
     false,
   );
 }
 
+/**
+ * `hook install --undo`. When the settings file still holds exactly what
+ * install wrote, it gets back exactly what it held before — byte for byte,
+ * or no file at all (and no `.claude/` either, if install created that).
+ * When something else has edited it since — Claude Code writes permission
+ * rules into settings.local.json — only this tool's entries come out and
+ * every other edit stays. Either way no backup file is left behind.
+ */
+function undoHookInstall(ctx: {
+  settingsPath: string;
+  bytes: Buffer | undefined;
+  raw: string | undefined;
+  root: Record<string, unknown>;
+  command: string;
+  dataDirs: string[];
+  dryRun: boolean;
+  jsonOut: boolean;
+  legacyNote: { legacy_settings?: boolean };
+}): void {
+  const { settingsPath, bytes, raw, root, command, dryRun, jsonOut, legacyNote } = ctx;
+  // No file, no snapshot lookup: there is nothing to put back.
+  let found: { path: string; snapshot: HookSettingsSnapshot } | undefined;
+  if (bytes !== undefined) {
+    for (const dir of ctx.dataDirs) {
+      const path = hookSnapshotPath(dir, settingsPath);
+      const snapshot = readHookSnapshot(path, settingsPath);
+      if (snapshot !== undefined) {
+        found = { path, snapshot };
+        break;
+      }
+    }
+  }
+  const plan = planHookUndo(root, { command, keepEmptyHooks: found?.snapshot.had_hooks_key === true });
+  const report = (restored: NonNullable<HookInstallReport['restored']>): void =>
+    printHookInstallResult(
+      settingsPath,
+      null,
+      { added: [], alreadyInstalled: [], replaced: [], removed: plan.removed, restored, ...legacyNote },
+      jsonOut,
+      dryRun,
+      true,
+    );
+
+  const original = found?.snapshot.original ?? null;
+  const createdDir = found?.snapshot.created_dir ?? null;
+  const removeFile = (): void => {
+    rmSync(settingsPath, { force: true });
+    if (createdDir !== null) removeCreatedDirs(settingsPath, createdDir);
+  };
+
+  if (found !== undefined && original !== null && bytes !== undefined && sha256Hex(bytes) === found.snapshot.written_sha256) {
+    if (!dryRun) {
+      if (original.existed) atomicWriteBytes(settingsPath, originalBytes(original));
+      else removeFile();
+      removeHookSnapshot(found.path);
+    }
+    report(original.existed ? 'original' : 'deleted');
+    return;
+  }
+
+  if (plan.removed.length === 0) {
+    // Nothing of ours is in the file, so a record of how to take it out is stale.
+    if (!dryRun && found !== undefined) removeHookSnapshot(found.path);
+    report('none');
+    return;
+  }
+  if (dryRun) {
+    report('entries');
+    return;
+  }
+
+  let restored: NonNullable<HookInstallReport['restored']> = 'entries';
+  if (original !== null && !original.existed && Object.keys(plan.root).length === 0) {
+    // Edited since, but nothing is left once our entries are out: the file
+    // did not exist before install, so it does not exist after undo.
+    removeFile();
+    restored = 'deleted';
+  } else if (original !== null && original.existed && sameJson(plan.root, originalBytes(original))) {
+    // Only the formatting moved: the original bytes say the same thing.
+    atomicWriteBytes(settingsPath, originalBytes(original));
+    restored = 'original';
+  } else {
+    atomicWriteBytes(settingsPath, renderSettings(plan.root, raw));
+  }
+  if (found !== undefined) removeHookSnapshot(found.path);
+  report(restored);
+}
+
+function sameJson(value: unknown, bytes: Buffer): boolean {
+  try {
+    return JSON.stringify(value) === JSON.stringify(JSON.parse(stripBom(bytes.toString('utf8'))));
+  } catch {
+    return false;
+  }
+}
 
 /* -------------------------------- protect --------------------------------
  * The one command in the pitch, and a thin front over code that already
@@ -3016,9 +3256,44 @@ async function cmdHookInstall(flags: Flags): Promise<void> {
  * `http --protect` select it and never create it (see `resolveGateway`).
  */
 
-/** Which `.claude/settings.json` the hook leg is installed into. */
-function hookSettingsPath(flags: Flags): string {
-  return resolve(asStr(flags.settings) ?? join('.claude', 'settings.json'));
+/** Claude Code's per-user project settings, which it keeps out of git. */
+const HOOK_SETTINGS_LOCAL = join('.claude', 'settings.local.json');
+/** The shared project settings, usually committed. */
+const HOOK_SETTINGS_SHARED = join('.claude', 'settings.json');
+
+function settingsHoldOurHook(path: string, command: string | undefined): boolean {
+  try {
+    const parsed: unknown = JSON.parse(stripBom(readFileSync(path, 'utf8')));
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) &&
+      hasManagedHook(parsed as Record<string, unknown>, command);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Which Claude Code settings file the hook leg lives in. `--settings` wins.
+ * Otherwise `.claude/settings.local.json`: `.claude/settings.json` is usually
+ * TRACKED, and a hook written there puts this machine's absolute node and
+ * cli.js paths into a file one commit away from every clone. The local file
+ * is the one Claude Code keeps out of git, and it applies to the same project.
+ *
+ * One exception, for installs made before that default: when only
+ * `.claude/settings.json` runs this recorder's hook, THAT file is the one
+ * updated, undone or checked, so an upgrade never leaves two hooks of ours
+ * recording every call twice. `doctor` additionally falls back to whichever
+ * of the two exists, so a hook that is there but not ours is reported as such
+ * rather than as a missing file.
+ */
+function hookSettingsPath(flags: Flags, opts: { command?: string | undefined; doctor?: boolean } = {}): string {
+  const explicit = asStr(flags.settings);
+  if (explicit !== undefined) return resolve(explicit);
+  const local = resolve(HOOK_SETTINGS_LOCAL);
+  const shared = resolve(HOOK_SETTINGS_SHARED);
+  if (settingsHoldOurHook(local, opts.command)) return local;
+  if (settingsHoldOurHook(shared, opts.command)) return shared;
+  if (opts.doctor === true && !existsSync(local) && existsSync(shared)) return shared;
+  return local;
 }
 
 async function cmdProtect(flags: Flags): Promise<void> {
@@ -3194,8 +3469,8 @@ async function cmdProtect(flags: Flags): Promise<void> {
   out(`  - ${ENV.DISABLE}=1 remains the documented kill switch for whoever controls`);
   out('    the environment: with it set, neither recording nor the gateway runs.');
 
-  // protect's exit code is doctor's, with ONE discount: `protect` writes
-  // `.claude/settings.json`, so running it from inside a live Claude Code
+  // protect's exit code is doctor's, with ONE discount: `protect` writes the
+  // hook settings file, so running it from inside a live Claude Code
   // session necessarily makes that session's snapshot stale. That C2 FAIL is
   // the correct consequence of a SUCCESSFUL install, and its remedy is the
   // restart line printed above — so `protect` does not report it as a
@@ -3277,7 +3552,7 @@ async function cmdDoctor(flags: Flags): Promise<void> {
   const settings = asStr(flags.settings);
   const report = await runDoctor({
     configPath,
-    ...(client === 'claude-code' || settings !== undefined ? { settingsPath: hookSettingsPath(flags) } : {}),
+    ...(client === 'claude-code' || settings !== undefined ? { settingsPath: hookSettingsPath(flags, { doctor: true }) } : {}),
     dataDir: config.dataDir,
     cliPath: resolveLocalWrapperPath(),
     probe,

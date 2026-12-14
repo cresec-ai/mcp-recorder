@@ -23,7 +23,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -473,8 +473,10 @@ describe('mcp-recorder protect', () => {
     expect(args).toContain('--policy');
     expect(args[args.indexOf('--policy') + 1]).toBe(join(dataDir, 'policy.starter.yaml'));
     // And the hook leg for the connectors no local proxy can see.
-    const settings = JSON.parse(readFileSync(join(dir, '.claude', 'settings.json'), 'utf8')) as Record<string, unknown>;
+    // ...in the per-user settings file, never the committed .claude/settings.json.
+    const settings = JSON.parse(readFileSync(join(dir, '.claude', 'settings.local.json'), 'utf8')) as Record<string, unknown>;
     expect(JSON.stringify(settings)).toContain('policy.starter.json');
+    expect(existsSync(join(dir, '.claude', 'settings.json'))).toBe(false);
     // Doctor's verdict is the LAST thing, and it is a measurement.
     expect(r.stdout).toContain('doctor: ');
     expect(r.stdout).toContain('tools discovered;');
@@ -552,6 +554,7 @@ describe('mcp-recorder protect', () => {
     expect(existsSync(join(dataDir, 'policy.starter.yaml'))).toBe(false);
     expect(existsSync(join(dataDir, 'policy.starter.json'))).toBe(false);
     expect(existsSync(join(dir, '.claude', 'settings.json'))).toBe(false);
+    expect(existsSync(join(dir, '.claude', 'settings.local.json'))).toBe(false);
     expect(readFileSync(join(dir, '.mcp.json'), 'utf8')).toBe(before);
   });
 
@@ -789,6 +792,20 @@ describe('mcp-recorder doctor', () => {
     const c5 = report.checks.find((c) => c.id === 'C5');
     expect(c5?.status).toBe('OK');
     expect(c5?.detail.join('\n')).toMatch(/\b[1-9][0-9]* policy_decision event/);
+  });
+
+  it('still reads a hook an earlier version installed into .claude/settings.json', () => {
+    // protect now installs into settings.local.json; an install from before
+    // that default lives in settings.json, and doctor must not call it missing.
+    const { dir, dataDir, mcpConfig } = protectedProject('ClickUp', ['clickup_delete_task']);
+    renameSync(join(dir, '.claude', 'settings.local.json'), join(dir, '.claude', 'settings.json'));
+    const r = cli(['doctor', '--client', 'claude-code', '--data-dir', dataDir, '--no-probe', '--json'], {
+      cwd: dir,
+      env: { MCP_RECORDER_MCP_CONFIG: mcpConfig },
+    });
+    const report = JSON.parse(r.stdout) as { checks: Array<{ id: string; status: string; summary: string }> };
+    const c2 = report.checks.find((c) => c.id === 'C2')!;
+    expect(c2.status, c2.summary).toBe('OK');
   });
 
   // The probe's accept condition, every way it can be wrong. These are unit
@@ -1240,7 +1257,7 @@ describe('mcp-recorder doctor', () => {
 
   it('FAILS C2 — not OK, not INCOMPLETE — when a managed hook\'s cli.js does not exist, naming the path and the fix', () => {
     const { dir, dataDir, mcpConfig } = protectedProject('ClickUp', ['clickup_delete_task']);
-    const settingsPath = join(dir, '.claude', 'settings.json');
+    const settingsPath = join(dir, '.claude', 'settings.local.json');
     moveInHookCommands(settingsPath, join(ROOT, 'dist', 'cli.js'), STALE_CLI);
 
     const { status, checks } = doctorJson(dir, dataDir, mcpConfig);
@@ -1293,7 +1310,7 @@ describe('mcp-recorder doctor', () => {
 
   it('protect replaces a stale managed hook and a stale wrapped entry instead of keeping or duplicating them', () => {
     const { dir, dataDir, mcpConfig } = protectedProject('ClickUp', ['clickup_delete_task']);
-    const settingsPath = join(dir, '.claude', 'settings.json');
+    const settingsPath = join(dir, '.claude', 'settings.local.json');
     const configPath = join(dir, '.mcp.json');
     const currentHooks = readFileSync(settingsPath, 'utf8');
     const currentConfig = readFileSync(configPath, 'utf8');

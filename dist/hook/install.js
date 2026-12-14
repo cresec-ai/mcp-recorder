@@ -22,7 +22,8 @@
  * whichever Node or install wrote it. A hook that is not ours — and
  * everything else in the settings file — is never touched.
  */
-import { matchHookCommand } from '../setup/shape.js';
+import { detectEol, detectIndent } from '../setup/io.js';
+import { matchHookCommand, shellWords } from '../setup/shape.js';
 const TOOL_EVENTS = ['PreToolUse', 'PostToolUse', 'PostToolUseFailure'];
 const END_EVENTS = ['SessionEnd', 'Stop'];
 const MANAGED_EVENTS = [...TOOL_EVENTS, ...END_EVENTS];
@@ -145,14 +146,62 @@ export function planHookInstall(root, opts) {
     }
     return { root: { ...root, hooks: nextHooks }, added, alreadyInstalled, replaced };
 }
+/* ------------------------------- inspect -------------------------------- */
+/** True when a managed event of `root` runs a hook command of ours: one of
+ *  the managed shape, or exactly `command` when one is given. */
+export function hasManagedHook(root, command) {
+    for (const event of MANAGED_EVENTS) {
+        for (const entry of hooksArrayOf(root, event)) {
+            if (!isMatcherEntry(entry))
+                continue;
+            if (entry.hooks.some((h) => h.command === command || isManagedHookCommand(h.command)))
+                return true;
+        }
+    }
+    return false;
+}
+/** The `--data-dir` value of every managed hook command in `root`, in order
+ *  and without repeats. `hook install` keeps what `--undo` needs in the data
+ *  dir it installs for, so this is where undo looks when it is not told. */
+export function managedHookDataDirs(root) {
+    const dirs = [];
+    for (const event of MANAGED_EVENTS) {
+        for (const entry of hooksArrayOf(root, event)) {
+            if (!isMatcherEntry(entry))
+                continue;
+            for (const h of entry.hooks) {
+                if (!isManagedHookCommand(h.command))
+                    continue;
+                const words = shellWords(h.command);
+                const i = words.indexOf('--data-dir');
+                const dir = i === -1 ? undefined : words[i + 1];
+                if (dir !== undefined && dir !== '' && !dirs.includes(dir))
+                    dirs.push(dir);
+            }
+        }
+    }
+    return dirs;
+}
+/** Serialise `root` the way the file it came from was written — its
+ *  indentation, its line ending, a leading BOM, and whether it ended in a
+ *  newline — so a rewrite changes only the entries it must. `raw` is the text
+ *  the file held, or undefined when there was no file. */
+export function renderSettings(root, raw) {
+    const src = raw ?? '';
+    const bom = src.charCodeAt(0) === 0xfeff ? '﻿' : '';
+    const eol = detectEol(src);
+    const endsWithNewline = src.trim() === '' || src.endsWith('\n');
+    return bom + JSON.stringify(root, null, detectIndent(src)).split('\n').join(eol) + (endsWithNewline ? eol : '');
+}
 /** Remove every hook command of ours from the managed events: the exact
  *  `opts.command` (a custom `--command` included), and any command of the
  *  managed SHAPE, whichever node binary or install location it names — so
  *  undo still works after an nvm switch or an upgrade moved either path. An
  *  entry with other hooks alongside ours keeps those; an entry left with
- *  zero hooks is dropped entirely. A hook that is not ours, and everything
- *  else in `root` (or in `root.hooks` for an event this module doesn't
- *  manage), is never touched. */
+ *  zero hooks is dropped entirely, and so is a `hooks` object this removal
+ *  left empty (install created it), unless `keepEmptyHooks` says the file had
+ *  one before. A hook that is not ours, and everything else in `root` (or in
+ *  `root.hooks` for an event this module doesn't manage), is never touched. */
 export function planHookUndo(root, opts) {
     if (!isPlainObject(root.hooks))
         return { root, removed: [] };
@@ -170,6 +219,13 @@ export function planHookUndo(root, opts) {
             else
                 delete nextHooks[event]; // no entries left for this event: drop the key entirely
         }
+    }
+    if (removed.length > 0 && Object.keys(nextHooks).length === 0 && opts.keepEmptyHooks !== true) {
+        // Install added the `hooks` key to a file that had none; leaving `"hooks": {}`
+        // behind is a change the person never made.
+        const rest = { ...root };
+        delete rest.hooks;
+        return { root: rest, removed };
     }
     return { root: { ...root, hooks: nextHooks }, removed };
 }
