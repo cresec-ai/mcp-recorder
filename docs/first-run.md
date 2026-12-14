@@ -148,7 +148,7 @@ wrapped 2 server(s):
   filesystem: node "/usr/local/lib/node_modules/@cresec/mcp-recorder/dist/cli.js" "--policy" "/Users/me/.mcp-recorder/policy.starter.yaml" "--" "npx" "-y" "@modelcontextprotocol/server-filesystem" "."
   corp-notes: node "/usr/local/lib/node_modules/@cresec/mcp-recorder/dist/cli.js" "--policy" "/Users/me/.mcp-recorder/policy.starter.yaml" "--" "node" "./server.js"
 
-hook: /Users/me/project/.claude/settings.json   (PreToolUse, PostToolUse, SessionEnd, Stop)
+hook: /Users/me/project/.claude/settings.local.json   (PreToolUse, PostToolUse, SessionEnd, Stop)
   covers the hosted connectors (ClickUp, Gmail, Drive, ...) that no local proxy can see.
 
 backup: /Users/me/project/.mcp.json.2026-09-21T18-04-11.bak
@@ -386,7 +386,7 @@ my private key, quietly" that a person wants.
 **3. `dont-touch-the-controls`** — `any_arg` against the recorder's own data
 directory, the starter policy files, the client MCP config files
 (`claude_desktop_config.json`, `.mcp.json`, `~/.cursor/mcp.json`) and
-`.claude/settings.json`.
+`.claude/settings.json` / `.claude/settings.local.json`.
 
 *Defence:* the one thing an agent must not be able to edit is the thing that
 governs it. *Honest caveat, which the file states in a comment:* this is
@@ -505,7 +505,7 @@ which is precisely the shape this command exists to catch.
 **C2 — hook wiring** (`claude-code`). Is the hook installed for `PreToolUse`,
 with what matcher, and does the installed command carry `--policy`? Does that
 JSON parse? Plus the session-snapshot trap: if a live `/tmp/mcp-config-*.json`
-exists and `.claude/settings.json` is **newer** than it, a session that began
+exists and the hook settings file is **newer** than it, a session that began
 before the hook was installed is still running and the hook is not in force for
 it. That is a `FAIL` with `restart the session` as the remedy, because
 AGENTS.md records it as producing "a false negative that looks like the product

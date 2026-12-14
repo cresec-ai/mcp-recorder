@@ -83,6 +83,18 @@ export declare function isManagedHookCommand(command: string): boolean;
  *  gate silently off. A `--command` that is not a managed shape keeps the
  *  old behaviour: exact-match idempotence, nothing else removed. */
 export declare function planHookInstall(root: Record<string, unknown>, opts: HookInstallOpts): HookInstallPlan;
+/** True when a managed event of `root` runs a hook command of ours: one of
+ *  the managed shape, or exactly `command` when one is given. */
+export declare function hasManagedHook(root: Record<string, unknown>, command?: string): boolean;
+/** The `--data-dir` value of every managed hook command in `root`, in order
+ *  and without repeats. `hook install` keeps what `--undo` needs in the data
+ *  dir it installs for, so this is where undo looks when it is not told. */
+export declare function managedHookDataDirs(root: Record<string, unknown>): string[];
+/** Serialise `root` the way the file it came from was written — its
+ *  indentation, its line ending, a leading BOM, and whether it ended in a
+ *  newline — so a rewrite changes only the entries it must. `raw` is the text
+ *  the file held, or undefined when there was no file. */
+export declare function renderSettings(root: Record<string, unknown>, raw: string | undefined): string;
 export interface HookUndoPlan {
     root: Record<string, unknown>;
     /** Event types an entry was removed from this run. */
@@ -93,8 +105,11 @@ export interface HookUndoPlan {
  *  managed SHAPE, whichever node binary or install location it names — so
  *  undo still works after an nvm switch or an upgrade moved either path. An
  *  entry with other hooks alongside ours keeps those; an entry left with
- *  zero hooks is dropped entirely. A hook that is not ours, and everything
- *  else in `root` (or in `root.hooks` for an event this module doesn't
- *  manage), is never touched. */
-export declare function planHookUndo(root: Record<string, unknown>, opts: Pick<HookInstallOpts, 'command'>): HookUndoPlan;
+ *  zero hooks is dropped entirely, and so is a `hooks` object this removal
+ *  left empty (install created it), unless `keepEmptyHooks` says the file had
+ *  one before. A hook that is not ours, and everything else in `root` (or in
+ *  `root.hooks` for an event this module doesn't manage), is never touched. */
+export declare function planHookUndo(root: Record<string, unknown>, opts: Pick<HookInstallOpts, 'command'> & {
+    keepEmptyHooks?: boolean;
+}): HookUndoPlan;
 export {};

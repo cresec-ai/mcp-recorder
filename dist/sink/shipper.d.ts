@@ -94,6 +94,34 @@ export interface ShipperResult {
     lastError?: string;
     posts: number;
 }
+/**
+ * `ship --drain` exit codes, one per outcome, so a CI step that wants to
+ * notice can tell a sink outage from a tamper stall from a fork. The
+ * documented `|| true` still swallows every one of them: whether a sink
+ * problem fails a build is the build's choice, never the recorder's. 1 is
+ * not used (it means "verification failed" elsewhere) and 2 stays the usage
+ * or configuration error every subcommand shares.
+ */
+export declare const DRAIN_EXIT: {
+    /** The receiver holds every sealed record (or there was nothing to ship). */
+    readonly drained: 0;
+    /** --timeout ran out with records still unsent: sink down, slow, 5xx, 429. */
+    readonly timeout: 3;
+    /** The shipper parked itself: the local chain does not verify or cannot
+     *  produce the next batch, the receiver is ahead of it, or the receiver
+     *  rejected the same batch twice. Retrying will not help; look first. */
+    readonly stalled: 4;
+    /** The sink refused this install: its credential (401/403), or it
+     *  answered for another chain or key. */
+    readonly rejected: 5;
+    /** The receiver holds a different history for this chain (chain_fork). */
+    readonly forked: 6;
+    /** Another shipper holds this data dir's lock, so this one shipped nothing. */
+    readonly busy: 7;
+};
+export type DrainOutcome = keyof typeof DRAIN_EXIT;
+/** Which DRAIN_EXIT outcome a finished drain run is. */
+export declare function drainOutcome(result: Pick<ShipperResult, 'state' | 'lag'>): DrainOutcome;
 /** No local growth and no delivery for this long: exit, and let the next
  *  `record`/`hook` respawn us. Supervised fleets pass 0 and run forever. */
 export declare const DEFAULT_IDLE_EXIT_MS: number;

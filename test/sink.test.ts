@@ -11,7 +11,7 @@
  *   5. an idempotent replay does not fork or duplicate.
  */
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -27,13 +27,14 @@ import type { AnyEvent, ChainRecord } from '../src/schema/events.js';
 import { normalizeSinkUrl, resolveSinkConfig } from '../src/sink/config.js';
 import { SINK_HEADERS, chainIdFromGenesisRecord, sinkSignedPayload } from '../src/sink/protocol.js';
 import { advanceSelfCheck, newSelfCheck } from '../src/sink/selfcheck.js';
-import { runShipper } from '../src/sink/shipper.js';
+import { DRAIN_EXIT, drainOutcome, runShipper } from '../src/sink/shipper.js';
 import { cliEntryPoint, ensureShipper } from '../src/sink/spawn.js';
 import {
   acquireShipLock,
   readCursorCache,
   readShipStatus,
   shipperLooksAlive,
+  writeShipStatus,
 } from '../src/sink/state.js';
 import type { EvidenceStore } from '../src/types.js';
 import { ENV } from '../src/types.js';
@@ -1070,8 +1071,9 @@ describe('ship CLI', () => {
         ['ship', '--data-dir', f.dataDir, '--store', 'jsonl', '--drain', '--timeout', '10s'],
         { [ENV.SINK]: sink.url, [ENV.SINK_TOKEN]: 'tok' },
       );
-      expect(drain.code ?? 0).toBe(0);
+      expect(drain.code).toBe(DRAIN_EXIT.drained);
       expect(drain.stderr).toMatch(/delivered 3 record\(s\)/);
+      expect(drain.stderr).toMatch(/exit 0 \(drained\)/);
       expect(sink.nextSeq(f.chainId)).toBe(4);
 
       const status = await runCli(
@@ -1142,15 +1144,19 @@ describe('ship CLI', () => {
   );
 
   it.skipIf(process.platform === 'win32')(
-    'a drain against a sink that is down exits 0 — a sink outage must never fail a build',
+    'a drain against a sink that is down exits 3 (timeout), its own code, which `|| true` still swallows',
     async () => {
+      // It used to exit 0, so a CI step could not notice even if it wanted
+      // to. Whether it fails the build stays the build's choice: the
+      // documented form is `ship --drain || true`.
       const f = await fixture('cli-down', 2);
       f.store.close();
       const run = await runCli(
         ['ship', '--data-dir', f.dataDir, '--store', 'jsonl', '--drain', '--timeout', '2s'],
         { [ENV.SINK]: 'https://sink.invalid.invalid.test', [ENV.SINK_TOKEN]: 'tok' },
       );
-      expect(run.code ?? 0).toBe(0);
+      expect(run.code).toBe(DRAIN_EXIT.timeout);
+      expect(run.stderr).toMatch(/exit 3 \(timeout\)/);
       expect(readShipStatus(f.dataDir)!.lag).toBe(2); // and the lag is on the record
     },
     60_000,
@@ -1181,7 +1187,9 @@ describe('ship CLI', () => {
         ['ship', '--data-dir', f.dataDir, '--store', 'jsonl', '--drain', '--timeout', '10s'],
         env,
       );
-      expect(drain.code ?? 0).toBe(0); // a stall is still fail-open for the build
+      // Its own code, distinct from an outage: retrying will not fix this one.
+      expect(drain.code).toBe(DRAIN_EXIT.stalled);
+      expect(drain.stderr).toMatch(/exit 4 \(stalled\)/);
       expect(drain.stderr).toMatch(/delivered 0 record\(s\)/);
       expect(drain.stderr).toMatch(/local evidence does not verify/);
       // The receiver's copy is exactly what the honest run left it.
@@ -1199,6 +1207,189 @@ describe('ship CLI', () => {
     },
     60_000,
   );
+
+  it.skipIf(process.platform === 'win32')(
+    'a drain the sink refuses (401) exits 5 (rejected)',
+    async () => {
+      const f = await fixture('cli-401', 2);
+      const sink = receiver(await startSinkReceiver({ requireToken: 'right' }));
+      f.store.close();
+      const run = await runCli(
+        ['ship', '--data-dir', f.dataDir, '--store', 'jsonl', '--drain', '--timeout', '10s'],
+        { [ENV.SINK]: sink.url, [ENV.SINK_TOKEN]: 'wrong' },
+      );
+      expect(run.code).toBe(DRAIN_EXIT.rejected);
+      expect(run.stderr).toMatch(/\(unauthorized\) — exit 5 \(rejected\)/);
+      expect(sink.chain(f.chainId)).toBeUndefined();
+    },
+    60_000,
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'a drain while another shipper holds the lock exits 7 (busy), not 0',
+    async () => {
+      const f = await fixture('cli-busy', 2);
+      const sink = receiver(await startSinkReceiver());
+      f.store.close();
+      const lock = acquireShipLock(f.dataDir)!;
+      cleanups.push(() => lock.release());
+      const run = await runCli(
+        ['ship', '--data-dir', f.dataDir, '--store', 'jsonl', '--drain', '--timeout', '5s'],
+        { [ENV.SINK]: sink.url },
+      );
+      expect(run.code).toBe(DRAIN_EXIT.busy);
+      expect(run.stderr).toMatch(/another shipper is already running/);
+      expect(sink.posts).toHaveLength(0);
+    },
+    60_000,
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'a drain into a receiver that holds another history for this chain exits 6 (forked)',
+    async () => {
+      // A copy of the data dir that grew differently: same key, same
+      // genesis, different seq 3-5. The original ships first.
+      const f = await fixture('cli-fork', 2);
+      const sink = receiver(await startSinkReceiver());
+      const env = { [ENV.SINK]: sink.url };
+      f.store.close();
+      const copyDir = tempDir('cli-fork-copy');
+      cpSync(f.dataDir, copyDir, { recursive: true });
+
+      await appendSigned(f.dataDir, 3, 'original');
+      const first = await runCli(['ship', '--data-dir', f.dataDir, '--store', 'jsonl', '--drain', '--timeout', '10s'], env);
+      expect(first.code).toBe(DRAIN_EXIT.drained);
+      expect(sink.nextSeq(f.chainId)).toBe(6);
+
+      await appendSigned(copyDir, 3, 'diverged');
+      const second = await runCli(['ship', '--data-dir', copyDir, '--store', 'jsonl', '--drain', '--timeout', '10s'], env);
+      expect(second.code).toBe(DRAIN_EXIT.forked);
+      expect(second.stderr).toMatch(/exit 6 \(forked\)/);
+    },
+    60_000,
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    '--status never shows attested_seq above next_seq - 1, whatever the status file says',
+    async () => {
+      // The shape a fork used to leave: the shipper's own resume point (12)
+      // beside the receiver's attestation of its OTHER branch (22).
+      const f = await fixture('cli-status-clamp', 2);
+      f.store.close();
+      writeShipStatus(f.dataDir, {
+        sink: 'https://sink.example.test',
+        state: 'forked',
+        local_head_seq: 22,
+        next_seq: 12,
+        attested_seq: 22,
+        lag: 11,
+        updated_at: new Date().toISOString(),
+        pid: 0,
+      });
+      const json = await runCli(['ship', '--data-dir', f.dataDir, '--store', 'jsonl', '--status', '--json'], {
+        [ENV.SINK]: 'https://sink.example.test',
+      });
+      const report = JSON.parse(json.stdout) as { next_seq: number; attested_seq: number };
+      expect(report.next_seq).toBe(12);
+      expect(report.attested_seq).toBe(11);
+      const text = await runCli(['ship', '--data-dir', f.dataDir, '--store', 'jsonl', '--status'], {
+        [ENV.SINK]: 'https://sink.example.test',
+      });
+      expect(text.stdout).toMatch(/receiver: *next_seq 12, attested_seq 11/);
+    },
+    60_000,
+  );
+});
+
+/** Append `count` events to the store in `dataDir` and sign the new head, as a recorder would. */
+async function appendSigned(dataDir: string, count: number, tag: string): Promise<void> {
+  const store = openStore({ dataDir, backend: 'jsonl' });
+  try {
+    const signer = await Signer.load(dataDir);
+    const sessionId = randomUUID();
+    const events: AnyEvent[] = [];
+    for (let i = 0; i < count; i++) events.push(toolCallEvent(sessionId, `${tag}_${String(i)}`, 'sk-test-secret'));
+    store.appendEvents(events);
+    const head = store.head();
+    store.addSignature(await signer.sign(head.seq, head.hash));
+  } finally {
+    store.close();
+  }
+}
+
+describe('ship --drain outcomes', () => {
+  it('maps every shipper end state to exactly one exit code', () => {
+    expect(drainOutcome({ state: 'idle', lag: 0 })).toBe('drained');
+    expect(drainOutcome({ state: 'idle', lag: 2 })).toBe('timeout');
+    expect(drainOutcome({ state: 'retrying', lag: 2 })).toBe('timeout');
+    expect(drainOutcome({ state: 'shipping', lag: 1 })).toBe('timeout');
+    expect(drainOutcome({ state: 'stalled', lag: 3 })).toBe('stalled');
+    expect(drainOutcome({ state: 'unauthorized', lag: 3 })).toBe('rejected');
+    expect(drainOutcome({ state: 'refused', lag: 3 })).toBe('rejected');
+    expect(drainOutcome({ state: 'forked', lag: 0 })).toBe('forked');
+    const codes = Object.values(DRAIN_EXIT);
+    expect(new Set(codes).size).toBe(codes.length); // one code per outcome
+    expect(codes).not.toContain(1); // 1 means "verification failed" elsewhere
+    expect(codes).not.toContain(2); // 2 is the shared usage error
+  });
+
+  it('a fork found on a POST does not report the other branch\'s attestation as this chain\'s', async () => {
+    // A running shipper fetched the cursor at seq 2; a copy of the data dir
+    // then shipped ITS seq 3-5, and only after that does this shipper post
+    // its own seq 3-5 and get chain_fork back, with the receiver's cursor
+    // (next_seq 6, attested_seq 5) attached. Its own resume point stays 3.
+    const f = await fixture('post-fork', 2);
+    const sink = receiver(await startSinkReceiver());
+    const base = {
+      sink: { url: sink.url },
+      toolVersion: '0.0.0-test',
+      surface: 'ship' as const,
+      ...FAST,
+    };
+    await runShipper({ ...base, dataDir: f.dataDir, store: f.store, signer: f.signer, drain: true, drainTimeoutMs: 5_000 });
+    expect(sink.nextSeq(f.chainId)).toBe(3);
+
+    const copyDir = tempDir('post-fork-copy');
+    cpSync(f.dataDir, copyDir, { recursive: true });
+    await appendSigned(copyDir, 3, 'copy');
+
+    let interleaved = false;
+    const result = await runShipper({
+      ...base,
+      dataDir: f.dataDir,
+      store: f.store,
+      signer: f.signer,
+      heartbeatIntervalMs: 60_000,
+      maxPosts: 2, // one heartbeat while caught up, then the batch that forks
+      sleep: async () => {
+        if (interleaved) return;
+        interleaved = true;
+        const copyStore = openStore({ dataDir: copyDir, backend: 'jsonl' });
+        try {
+          const copied = await runShipper({
+            ...base,
+            dataDir: copyDir,
+            store: copyStore,
+            signer: await Signer.loadExisting(copyDir),
+            drain: true,
+            drainTimeoutMs: 5_000,
+          });
+          expect(copied.delivered).toBe(3);
+        } finally {
+          copyStore.close();
+        }
+        f.seal(3, 'sk-test-secret');
+        const head = f.store.head();
+        f.store.addSignature(await f.signer.sign(head.seq, head.hash));
+      },
+    });
+
+    expect(result.state).toBe('forked');
+    expect(sink.chain(f.chainId)!.attestedSeq).toBe(5); // the receiver attests the copy's branch
+    const status = readShipStatus(f.dataDir)!;
+    expect(status.next_seq).toBe(3);
+    expect(status.attested_seq).toBe(2); // only the shared prefix attests this chain
+  });
 });
 
 /* ------------------------------------------------------------------ */

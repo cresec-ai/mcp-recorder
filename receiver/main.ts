@@ -16,7 +16,7 @@ import { resolve } from 'node:path';
 import { GENESIS_HASH } from '../src/chain/hash.js';
 import { verifyRecords } from '../src/verify/verify.js';
 import { VERSION } from '../src/version.js';
-import { ReceiverStore } from './store.js';
+import { ReceiverStore, operatorTokenPath } from './store.js';
 import { loadAuthConfig } from './auth.js';
 import { serveReceiver } from './server.js';
 import { exportReceivedChain } from './export.js';
@@ -107,12 +107,15 @@ async function main(argv: string[]): Promise<number> {
       ...(str(flags, 'tls-key') !== undefined ? { tlsKey: str(flags, 'tls-key')! } : {}),
     });
     const auth = handle.receiver.auth;
+    // The operator token's PATH, never the token: stdout is where service
+    // managers, CI logs and terminal scrollback keep things, and a bearer
+    // token printed there is a bearer token kept there.
     process.stdout.write(
       `mcp-recorder reference receiver v${VERSION}\n` +
         `  listening    ${handle.url}\n` +
         `  data dir     ${dataDir}\n` +
         `  ingest auth  ${auth.tokens.length} token(s) from ${auth.source}\n` +
-        `  operator     Authorization: Bearer ${handle.operatorToken}\n` +
+        `  operator     token in ${operatorTokenPath(dataDir)} (send it as Authorization: Bearer <token>)\n` +
         (handle.url.startsWith('http://') && !/\/\/(127\.|\[::1\]|localhost)/.test(handle.url)
           ? '  WARNING      serving plain HTTP on a non-loopback address; put a TLS terminator in front\n'
           : '') +

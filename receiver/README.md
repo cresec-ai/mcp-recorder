@@ -79,9 +79,18 @@ is the correct posture for a receiver nobody has configured, and the startup
 banner says so.
 
 An **operator token** is minted on first run into
-`<data-dir>/operator-token.txt` (mode 0600) and printed at startup. It is
-separate from the ingest tokens and only grants the read-only endpoints: an
-install that can write cannot enumerate the fleet.
+`<data-dir>/operator-token.txt` (mode 0600). The startup banner prints that
+file's **path**, never the token itself: stdout is what service managers, CI
+logs and terminal scrollback keep, and a bearer token printed there would be
+kept there too. Read it from the file when you need it:
+
+```bash
+OPERATOR_TOKEN="$(cat ./receiver-data/operator-token.txt)"
+curl -H "Authorization: Bearer $OPERATOR_TOKEN" http://127.0.0.1:8787/v1/chains
+```
+
+It is separate from the ingest tokens and only grants the read-only
+endpoints: an install that can write cannot enumerate the fleet.
 
 ---
 

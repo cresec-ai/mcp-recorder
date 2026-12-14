@@ -469,6 +469,19 @@ function integrityBanner(verify: VerifyResult): string {
 <ul>${items}</ul></div>`;
 }
 
+/**
+ * An empty store renders as a page with no sessions — and, with a passing
+ * verify over zero events, a green "chain intact" banner. That reads as
+ * "nothing happened" when the usual truth is "this is not the store you
+ * meant" (a default data dir, a typo, a recorder that never wrapped
+ * anything). So it is said in words, where the green banner would have been.
+ */
+function noEventsBanner(): string {
+  return `<div class="banner warn" id="no-events">⚠ no events: the store above holds no recorded events, so there is nothing to replay.
+<ul><li>If you expected evidence here, check that <code>--data-dir</code> names the store the recorder writes to,
+and that your MCP servers are really wrapped (<code>mcp-recorder doctor</code>).</li></ul></div>`;
+}
+
 function sessionPicker(sessions: SessionSummary[]): string {
   if (sessions.length === 0) return '<p class="dim">No sessions recorded.</p>';
   const rows = sessions
@@ -528,6 +541,7 @@ header .meta code { color: var(--fg); }
 .banner { margin: .75rem 0; padding: .5rem .75rem; border-radius: 6px; font-weight: 600; }
 .banner.ok { background: rgba(79,195,128,.12); border: 1px solid var(--ok); color: var(--ok); }
 .banner.bad { background: rgba(224,108,117,.12); border: 1px solid var(--bad); color: var(--bad); }
+.banner.warn { background: rgba(224,169,63,.12); border: 1px solid var(--warn); color: var(--warn); }
 .banner ul { margin: .5rem 0 0; font-weight: 400; color: var(--fg); }
 .blast { margin: 1rem 0; padding: .75rem; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
 .blast form { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
@@ -701,6 +715,13 @@ export function renderTimelineHtml(store: EvidenceStore, opts: RenderOpts = {}):
   );
 
   const titleSuffix = selected !== undefined ? ` — session ${escapeHtml(selected)}` : '';
+  // The whole store, not one session, holds nothing. A failing verify still
+  // shows its red banner; a passing one over zero events is not shown, since
+  // "chain intact, 0 events" in green is the reassurance this replaces.
+  const storeEmpty = selected === undefined && records.length === 0;
+  const banners =
+    (storeEmpty ? noEventsBanner() : '') +
+    (opts.verify !== undefined && !(storeEmpty && opts.verify.ok) ? integrityBanner(opts.verify) : '');
 
   return `<!doctype html>
 <html lang="en">
@@ -715,7 +736,7 @@ export function renderTimelineHtml(store: EvidenceStore, opts: RenderOpts = {}):
 <header>
 <h1>mcp-recorder — evidence replay${titleSuffix}</h1>
 <div class="meta">store: <code>${escapeHtml(store.backend)}</code> · <code>${escapeHtml(store.path)}</code></div>
-${opts.verify !== undefined ? integrityBanner(opts.verify) : ''}
+${banners}
 </header>
 <section class="blast">
 <form id="blast-form" autocomplete="off">

@@ -7,6 +7,7 @@
  * (verify/query/sessions) print human or --json output on stdout.
  *
  * Exit codes: 0 ok (record/http: the wrapped server's code), 1 verification
- * failed / nothing to export, 2 usage or unexpected error.
+ * failed / nothing to export, 2 usage or unexpected error. `ship --drain`
+ * has one code per outcome on top of those (DRAIN_EXIT, src/sink/shipper.ts).
  */
 export {};

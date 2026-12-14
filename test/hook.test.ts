@@ -796,7 +796,7 @@ describe('mcp-recorder hook install', () => {
     const dir = tmpDir('mcp-hook-install-command-');
     const settingsPath = join(dir, 'settings.json');
     const repoRelativeCmd = 'node dist/cli.js hook --data-dir .mcp-recorder';
-    await runCli(['hook', 'install', '--settings', settingsPath, '--command', repoRelativeCmd]);
+    await runCli(['hook', 'install', '--settings', settingsPath, '--command', repoRelativeCmd, '--data-dir', join(dir, 'data')]);
     const settings = readSettings(settingsPath) as {
       hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>>;
     };
@@ -850,7 +850,7 @@ describe('mcp-recorder hook install', () => {
     );
 
     const command = 'node dist/cli.js hook --data-dir .mcp-recorder';
-    const install = await runCli(['hook', 'install', '--settings', settingsPath, '--command', command, '--json']);
+    const install = await runCli(['hook', 'install', '--settings', settingsPath, '--command', command, '--data-dir', join(dir, 'data'), '--json']);
     expect(install.code).toBe(0);
 
     let settings = readSettings(settingsPath) as {
@@ -863,7 +863,7 @@ describe('mcp-recorder hook install', () => {
     expect(settings.hooks.PreToolUse.some((e) => e.matcher === 'Bash')).toBe(true);
     expect(settings.hooks.PreToolUse.some((e) => e.hooks.some((h) => h.command === command))).toBe(true);
 
-    const undo = await runCli(['hook', 'install', '--settings', settingsPath, '--command', command, '--undo', '--json']);
+    const undo = await runCli(['hook', 'install', '--settings', settingsPath, '--command', command, '--data-dir', join(dir, 'data'), '--undo', '--json']);
     expect(undo.code).toBe(0);
     const undoPayload = JSON.parse(undo.stdout) as { removed: string[] };
     expect(undoPayload.removed.sort()).toEqual(MANAGED_EVENTS);
@@ -894,7 +894,7 @@ describe('mcp-recorder hook install', () => {
     const command = 'node dist/cli.js hook --data-dir .mcp-recorder';
     type Hooks = Record<string, Array<{ matcher?: string; hooks: Array<{ type: string; command: string }> }>>;
 
-    const install = await runCli(['hook', 'install', '--settings', settingsPath, '--command', command, '--json']);
+    const install = await runCli(['hook', 'install', '--settings', settingsPath, '--command', command, '--data-dir', join(dir, 'data'), '--json']);
     expect(install.code).toBe(0);
     expect((JSON.parse(install.stdout) as { added: string[] }).added).toContain('PostToolUseFailure');
     let settings = readSettings(settingsPath) as { hooks: Hooks };
@@ -903,13 +903,13 @@ describe('mcp-recorder hook install', () => {
     expect(ours).toEqual({ matcher: 'mcp__.*', hooks: [{ type: 'command', command }] });
     expect(ours).toEqual(settings.hooks.PostToolUse![0]);
 
-    const again = await runCli(['hook', 'install', '--settings', settingsPath, '--command', command, '--json']);
+    const again = await runCli(['hook', 'install', '--settings', settingsPath, '--command', command, '--data-dir', join(dir, 'data'), '--json']);
     const againPayload = JSON.parse(again.stdout) as { added: string[]; alreadyInstalled: string[] };
     expect(againPayload.added).toEqual([]);
     expect(againPayload.alreadyInstalled).toContain('PostToolUseFailure');
     expect((readSettings(settingsPath) as { hooks: Hooks }).hooks.PostToolUseFailure).toHaveLength(2);
 
-    const undo = await runCli(['hook', 'install', '--settings', settingsPath, '--command', command, '--undo', '--json']);
+    const undo = await runCli(['hook', 'install', '--settings', settingsPath, '--command', command, '--data-dir', join(dir, 'data'), '--undo', '--json']);
     expect(undo.code).toBe(0);
     expect((JSON.parse(undo.stdout) as { removed: string[] }).removed).toContain('PostToolUseFailure');
     settings = readSettings(settingsPath) as { hooks: Hooks };
@@ -924,7 +924,7 @@ describe('mcp-recorder hook install', () => {
     writeFileSync(settingsPath, JSON.stringify({ hooks: {} }, null, 2));
     const before = readFileSync(settingsPath, 'utf8');
 
-    const result = await runCli(['hook', 'install', '--settings', settingsPath, '--undo', '--json']);
+    const result = await runCli(['hook', 'install', '--settings', settingsPath, '--data-dir', join(dir, 'data'), '--undo', '--json']);
     expect(result.code).toBe(0);
     const payload = JSON.parse(result.stdout) as { removed: string[] };
     expect(payload.removed).toEqual([]);

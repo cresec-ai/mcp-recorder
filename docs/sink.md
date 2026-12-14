@@ -63,8 +63,8 @@ runs TLS inside the tunnel).
 | Surface | What you configure |
 |---|---|
 | **Laptop** | `mcp-recorder setup` writes the two vars into the client's MCP `env` block, or you export them in your shell profile. The shipper is auto-started; nothing to install or supervise. **The agent runs as the same user and can read both values** — this configuration is for visibility, not adversarial assurance. |
-| **CI job** | Two repository secrets → two env vars. Add a final step `mcp-recorder ship --drain --timeout 30s || true`, because a short-lived runner may vanish before the shipper drains. The `|| true` is the fail-open rule applied to CI: a sink outage must never fail a customer's build. |
-| **Claude Code cloud session** | The two env vars in the environment config, plus the single `.claude/settings.json` hook entry `mcp-recorder hook install` already writes — unchanged. The hook picks the sink up from the environment. |
+| **CI job** | Two repository secrets → two env vars. Add a final step `mcp-recorder ship --drain --timeout 30s || true`, because a short-lived runner may vanish before the shipper drains. The `|| true` is the fail-open rule applied to CI: a sink outage must never fail a customer's build. A step that wants to *notice* can read the exit code instead ([`ship --drain` exit codes](#ship---drain-exit-codes)). |
+| **Claude Code cloud session** | The two env vars in the environment config, plus the hook entries `mcp-recorder hook install` already writes (to `.claude/settings.local.json` by default, or wherever `--settings` points) — unchanged. The hook picks the sink up from the environment. |
 | **Managed fleet** | The same two variables, but in a root-owned MDM profile / systemd `Environment=` / launchd plist, and the hook entry in the managed-settings path rather than `.claude/settings.json`. Keys enrolled in pinned mode, a supervised `mcp-recorder ship --idle-exit 0` unit, and an alert on missing heartbeats. **This is the only configuration in which the threat-model claims below hold.** |
 
 ---
@@ -87,6 +87,38 @@ last error:   (none)
 That single command is the operator's whole mental model, and it is what
 turns a stall from an invisible condition into a human-legible one. It
 touches no network and takes no lock.
+
+`attested_seq` is never shown above `next_seq - 1`. It counts the receiver's
+attestation of **this** chain's records, and the receiver only holds this
+chain up to `next_seq - 1`. After a fork the receiver's own cursor attests
+its other branch (it once printed as `next_seq 12, attested_seq 22`); that
+attestation says nothing about the records here, so it is not reported as if
+it did. The `forked` state and the last error say what happened.
+
+### `ship --drain` exit codes
+
+`--drain` ships the backlog and exits. Its exit code says how that went, one
+code per outcome, so a CI step can tell an outage from a tamper stall from a
+fork. The daemon form (no `--drain`) exits 0 as before.
+
+| Code | Outcome | Meaning | What to do |
+|---|---|---|---|
+| 0 | drained | The receiver holds every sealed record, or nothing was recorded. | Nothing. |
+| 2 | usage | No sink configured, a bad flag or a bad `--timeout`. Shared with every other subcommand. | Fix the command or the environment. |
+| 3 | timeout | `--timeout` ran out with records still unsent: the sink is down, slow, answering 5xx or 429, or not linking a batch yet. | Usually transient. The next shipper run resumes from the receiver's cursor. |
+| 4 | stalled | The shipper parked itself: the local chain no longer verifies, the store cannot produce the next batch, the receiver is ahead of the local head, the receiver rejected the same batch twice, or there are records but no signing key. | Retrying will not help. Run `mcp-recorder verify` and `mcp-recorder ship --status`. |
+| 5 | rejected | The sink refused this install: its credential (401/403), or it answered for another chain or key. | Check the token and the sink URL. |
+| 6 | forked | The receiver holds a different history for this chain (`chain_fork`). This is the tamper signal. | Investigate; it is never reconciled automatically. |
+| 7 | busy | Another shipper holds this data dir's lock, so this run shipped nothing. | Wait for it, or stop it, and drain again. |
+
+1 is not used: elsewhere it means "verification failed". `|| true` still
+swallows every code, which is the documented CI form: whether a sink problem
+fails a build is the build's decision, never the recorder's. To notice
+without failing, keep the code:
+
+```sh
+mcp-recorder ship --drain --timeout 30s || echo "evidence sink: ship exit $?" >&2
+```
 
 ---
 

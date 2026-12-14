@@ -56,14 +56,43 @@ mcp-recorder hook install
 
 This merges `PreToolUse`/`PostToolUse`/`PostToolUseFailure` (matcher
 `mcp__.*`, or `.*` with `--all-tools`) and `SessionEnd`/`Stop` hook entries into
-`.claude/settings.json` in the current directory (created if missing),
-each running `mcp-recorder hook --data-dir <your data dir>`. It is:
+`.claude/settings.local.json` in the current directory (created if missing),
+each running `mcp-recorder hook --data-dir <your data dir>`.
 
-- **Safe**: a timestamped backup (`settings.json.bak-<timestamp>`) is written
-  before any change, and every key already in the file — including hook
-  entries for other tools — is preserved untouched.
-- **Reversible**: `mcp-recorder hook install --undo` removes the entries
-  this tool added, leaving everything else in place. They are recognised by
+Why `settings.local.json`: it is the per-user project settings file, which
+Claude Code keeps out of git, and its hooks apply to the project exactly like
+those in `.claude/settings.json`. `.claude/settings.json` is usually
+committed, and the hook command holds this machine's absolute `node` and
+`cli.js` paths, which mean nothing on anyone else's machine. To share the
+hook with a team on purpose, pass `--settings .claude/settings.json`.
+
+Installs made before this default put the hook in `.claude/settings.json`.
+When that file already runs this recorder's hook and `settings.local.json`
+does not, a bare `hook install`, `hook install --undo`, `protect` and
+`doctor` all keep using `.claude/settings.json` (and say so), so an upgrade
+never ends up with two hooks of ours recording every call twice. To move it,
+run `mcp-recorder hook install --undo` and then `mcp-recorder hook install`.
+
+It is:
+
+- **Safe**: before the first change, the file's exact bytes (or the fact
+  that there was no file) are kept in `<data-dir>/hook-install/`, outside the
+  project, so nothing new appears in your repository for a `git add .` to
+  pick up. If that record cannot be written, nothing is changed. Every key
+  already in the file — including hook entries for other tools — is
+  preserved untouched, and the file keeps its indentation, line endings and
+  final newline.
+- **Reversible, byte for byte**: `mcp-recorder hook install --undo` puts the
+  file back exactly as it was before install — the same bytes, or no file at
+  all (and no `.claude/` either, if install created it and it is still
+  empty) — as long as nothing else has edited it since. If something has
+  (Claude Code itself adds permission rules to `settings.local.json`), undo
+  removes only the entries this tool added, keeps every other edit, and
+  drops a `hooks` key it emptied when the original had none. `--json`
+  reports which happened in `restored`: `original`, `deleted`, `entries`, or
+  `none` when there was nothing of ours to remove. Undo finds the record in
+  `--data-dir`, or in the data dir the installed hook command names. The
+  entries are recognised by
   the shape of their command (`<node> <.../dist/cli.js> hook ...`, or the
   `npx` / global `mcp-recorder hook ...` forms), not by the exact node or
   `cli.js` path, so undo still works after an nvm switch or an upgrade moved
@@ -87,20 +116,24 @@ mcp-recorder hook install [--settings PATH] [--all-tools] [--policy FILE]
                            [--dry-run] [--undo] [--json]
 ```
 
-- `--settings PATH` — settings file to edit (default `.claude/settings.json`
-  in the current directory; also works with a user-level
-  `~/.claude/settings.json` or a `.claude/settings.local.json`).
+- `--settings PATH` — settings file to edit (default
+  `.claude/settings.local.json` in the current directory, or
+  `.claude/settings.json` when an earlier install put the hook there; also
+  works with the shared `.claude/settings.json` or a user-level
+  `~/.claude/settings.json`).
 - `--all-tools` — matcher `.*` instead of `mcp__.*`, so built-in tools
   (`Bash`, `Edit`, `Read`, ...) are recorded too, not just MCP tools.
 - `--policy FILE` — bakes `--policy FILE` into the generated hook command
   (see **Policy** below).
 - `--data-dir D` — bakes `--data-dir D` into the generated hook command
-  (default `~/.mcp-recorder`, same default as every other subcommand).
+  (default `~/.mcp-recorder`, same default as every other subcommand), and
+  is where the undo record is kept.
 - `--command CMD` — use this exact command line instead of the generated
   one, e.g. a repo-relative development form:
   `--command "node dist/cli.js hook --data-dir .mcp-recorder"`.
 - `--dry-run` — print what would change; write nothing.
-- `--undo` — remove every hook of this tool's shape (and the exact
+- `--undo` — restore the file as it was before install, or, if it was
+  edited since, remove every hook of this tool's shape (and the exact
   `--command`, when one is given).
 
 Fully restart Claude Code after installing (or uninstalling) for the hook
