@@ -46,7 +46,7 @@ timestamped backup and a sidecar so `--undo` restores it exactly:
 | `--client` | Config file |
 | --- | --- |
 | `claude-desktop` | macOS `~/Library/Application Support/Claude/claude_desktop_config.json`; Windows `%APPDATA%\Claude\claude_desktop_config.json` (or the Microsoft Store install's copy); Linux `~/.config/Claude/claude_desktop_config.json` |
-| `claude-code` | `.mcp.json` in the current directory if there is one, else `~/.claude.json`; plus the hook in `.claude/settings.json` in the current directory |
+| `claude-code` | `.mcp.json` in the current directory if there is one, else `~/.claude.json`; plus the hook in `.claude/settings.local.json` in the current directory (`.claude/settings.json` if an earlier install put it there) |
 | `cursor` | `~/.cursor/mcp.json` |
 
 `--config PATH` points it at any other file. Manual edits, Windows and WSL:
@@ -84,9 +84,11 @@ npm uninstall -g @cresec/mcp-recorder
 ```
 
 Use the same `--client` you passed to `protect`. `hook install --undo` edits
-`.claude/settings.json` in the current directory, so run it where you ran
-`protect` (or pass `--settings PATH`). Restart the client. Your data directory
-is left in place; delete it yourself if you want the log gone.
+`.claude/settings.local.json` in the current directory (or
+`.claude/settings.json`, if an earlier install put the hook there), so run
+it where you ran `protect` (or pass `--settings PATH`). Restart the client.
+Your data directory is left in place; delete it yourself if you want the log
+gone.
 
 ## Where it was tested
 

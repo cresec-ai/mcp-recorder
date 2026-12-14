@@ -170,7 +170,8 @@ interface.
 never a pass there either, so `mcp-recorder protect --client X && echo
 installed` cannot print that line over a server that failed to start during
 discovery and was therefore never checked against the policy. It applies one
-discount, and only one: `protect` writes `.claude/settings.json`, so running
+discount, and only one: `protect` writes `.claude/settings.local.json` (or
+`.claude/settings.json`, if an earlier install put the hook there), so running
 it from inside a live Claude Code session necessarily makes that session's
 hook snapshot stale. That C2 FAIL (`code: "stale-session"` in `--json`) is the
 correct consequence of a *successful* install and its remedy is the restart
